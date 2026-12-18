@@ -11,6 +11,8 @@ install:
   - pip install python-slugify
   - pip install mock
   - pip install psutil
+  - pip install numpy
+  - pip install pandas
 script:
   - coverage run -m py.test --verbose tests/unit
 after_success:

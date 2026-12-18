@@ -1,6 +1,8 @@
 import csv
+import logging
 import os
 import os.path as op
+import re
 import threading
 import time
 import timeit
@@ -10,6 +12,8 @@ from functools import reduce
 from AndroidRunner import util
 from AndroidRunner import Tests
 from AndroidRunner.Plugins.Profiler import Profiler
+
+logger = logging.getLogger('Android')
 
 
 class Android(Profiler):
@@ -59,7 +63,12 @@ class Android(Profiler):
                 result = device.shell('dumpsys meminfo {}'.format(app))
                 if 'No process found' in result:
                     raise Exception('Android Profiler: {}'.format(result))
-            return ' '.join(result.strip().split()).split()[1]
+            # Matches the "TOTAL" row of the table and the "TOTAL:" / "TOTAL PSS:" summary lines. The output
+            # can lack both, e.g. when dumping the app process fails, so the value is validated.
+            match = re.search(r'TOTAL(?: PSS)?:?\s+(\d+)', result)
+            if match is None:
+                raise Exception('Android Profiler: could not parse memory usage of {}: {}'.format(app, result))
+            return match.group(1)
 
     def start_profiling(self, device, **kwargs):
         self.profile = True
@@ -70,22 +79,30 @@ class Android(Profiler):
     def get_data(self, device, app):
         """Runs the profiling methods every self.interval seconds in a separate thread"""
         self.lock.acquire()
-        if not self.profile:
+        try:
+            if not self.profile:
+                return
+            start = timeit.default_timer()
+            try:
+                device_time = device.shell('date -u')
+                row = [device_time]
+                if 'cpu' in self.data_points:
+                    row.append(self.get_cpu_usage(device))
+                if 'mem' in self.data_points:
+                    row.append(self.get_mem_usage(device, app))
+                self.data.append(row)
+            except Exception as e:
+                # A failed sample (e.g. the app is restarting) must not stop the sampling loop
+                self.logger.warning('Skipping sample: {}'.format(e))
+            end = timeit.default_timer()
+            # timer results could be negative
+            interval = max(float(0), self.interval - max(0, int(end - start)))
+            reschedule = self.profile
+        finally:
+            # Always release the lock, otherwise stop_profiling() blocks forever
             self.lock.release()
-            return
-        start = timeit.default_timer()
-        device_time = device.shell('date -u')
-        row = [device_time]
-        if 'cpu' in self.data_points:
-            row.append(self.get_cpu_usage(device))
-        if 'mem' in self.data_points:
-            row.append(self.get_mem_usage(device, app))
-        self.data.append(row)
-        end = timeit.default_timer()
-        # timer results could be negative
-        interval = max(float(0), self.interval - max(0, int(end - start)))
-        self.lock.release()
-        threading.Timer(interval, self.get_data, args=(device, app)).start()
+        if reschedule:
+            threading.Timer(interval, self.get_data, args=(device, app)).start()
 
     def stop_profiling(self, device, **kwargs):
         self.lock.acquire()
@@ -139,8 +156,14 @@ class Android(Profiler):
                 init = dict(
                     {fn: 0 for fn in reader.fieldnames if fn != 'datetime'}, **{'count': 0})
                 run_total = reduce(add_row, reader, init)
+                if run_total['count'] == 0:
+                    logger.warning('No samples in {}, skipping it'.format(run_file))
+                    continue
                 runs.append(
                     {k: v / run_total['count'] for k, v in list(run_total.items()) if k != 'count'})
+        if not runs:
+            logger.warning('No runs with samples found in {}'.format(logs_dir))
+            return OrderedDict()
         runs_total = reduce(
             lambda x, y: {k: v + y[k] for k, v in list(x.items())}, runs)
         return OrderedDict(
@@ -179,3 +202,5 @@ class Android(Profiler):
                         for f in reader.fieldnames:
                             row_dict.update({f: row[f]})
                     return OrderedDict(row_dict)
+        logger.warning('No Aggregated.csv found in {}'.format(logs_dir))
+        return OrderedDict()

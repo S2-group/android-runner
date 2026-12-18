@@ -1,5 +1,6 @@
 import copy
 import csv
+import os
 import os.path as op
 
 import pytest
@@ -8,7 +9,13 @@ from lxml.etree import ElementTree
 import paths
 import subprocess
 import datetime
+from collections import OrderedDict
+
+import pandas as pd
 from AndroidRunner.Plugins.android.Android import Android
+from AndroidRunner.Plugins.batterymanager.Batterymanager import Batterymanager
+from AndroidRunner.Plugins.frametimes.Frametimes import Frametimes
+from AndroidRunner.Plugins.garbagecollection.Garbagecollection import Garbagecollection
 from AndroidRunner.Plugins.Profiler import Profiler
 from AndroidRunner.Plugins.Profiler import ProfilerException
 from AndroidRunner.Plugins.trepn.Trepn import Trepn
@@ -353,6 +360,91 @@ class TestAndroidPlugin(object):
         assert len(aggregated_final_rows) == 2
         assert aggregated_final_rows['android_cpu'] == '19.017852474323064'
         assert aggregated_final_rows['android_mem'] == '1280213.4222222222'
+
+    def test_get_mem_usage_app_summary_line(self, android_plugin, mock_device):
+        mock_device.shell.return_value = '  TOTAL PSS:    20411            TOTAL RSS:    80312       TOTAL SWAP PSS:      980'
+
+        mem_usage = android_plugin.get_mem_usage(mock_device, 'com.google.android.calendar')
+
+        assert mem_usage == "20411"
+
+    def test_get_mem_usage_app_header_only(self, android_plugin, mock_device):
+        # Output of "dumpsys meminfo <app>" when dumping the app process fails
+        header_only = 'Applications Memory Usage (in Kilobytes):\n' \
+                      'Uptime: 2389165 Realtime: 2389165\n\n' \
+                      '** MEMINFO in pid 12345 [com.example.app] **\n' \
+                      'Got RemoteException! android.os.DeadObjectException'
+        mock_device.shell.side_effect = ['', header_only]
+
+        with pytest.raises(Exception) as exception:
+            android_plugin.get_mem_usage(mock_device, 'com.example.app')
+
+        assert 'Android Profiler: could not parse memory usage' in str(exception.value)
+
+    @patch('timeit.default_timer')
+    @patch('threading.Timer')
+    @patch('AndroidRunner.Plugins.android.Android.Android.get_cpu_usage')
+    @patch('AndroidRunner.Plugins.android.Android.Android.get_mem_usage')
+    def test_get_data_device_error_releases_lock(self, get_mem_usage_mock, get_cpu_usage_mock, timer_mock,
+                                                 timeit_mock, android_plugin, mock_device):
+        timeit_mock.side_effect = [100, 200]
+        mock_device.shell.return_value = 'device_time'
+        get_cpu_usage_mock.return_value = "cpu_usage"
+        get_mem_usage_mock.side_effect = Exception('Android Profiler: No process found for: app')
+        android_plugin.profile = True
+        old_data = copy.deepcopy(android_plugin.data)
+
+        android_plugin.get_data(mock_device, 'app')
+
+        assert not android_plugin.lock.locked()
+        assert android_plugin.data == old_data
+        timer_mock.assert_called_once()
+        android_plugin.stop_profiling(mock_device)
+        assert android_plugin.profile is False
+
+    @patch('timeit.default_timer')
+    @patch('threading.Timer')
+    @patch('AndroidRunner.Plugins.android.Android.Android.get_cpu_usage')
+    def test_get_data_no_reschedule_after_stop(self, get_cpu_usage_mock, timer_mock, timeit_mock,
+                                               android_plugin, mock_device):
+        timeit_mock.side_effect = [100, 200]
+        mock_device.shell.return_value = 'device_time'
+        android_plugin.data_points = ['cpu']
+        android_plugin.profile = True
+
+        def stop_while_sampling(device):
+            android_plugin.profile = False
+            return 'cpu_usage'
+
+        get_cpu_usage_mock.side_effect = stop_while_sampling
+
+        android_plugin.get_data(mock_device, 'app')
+
+        assert not android_plugin.lock.locked()
+        timer_mock.assert_not_called()
+
+    def test_aggregate_android_subject_no_runs(self, android_plugin, tmpdir):
+        test_logs_aggregated = android_plugin.aggregate_android_subject(str(tmpdir))
+
+        assert test_logs_aggregated == OrderedDict()
+
+    def test_aggregate_android_subject_skips_empty_run(self, android_plugin, fixture_dir, tmpdir):
+        source_file = op.join(fixture_dir, 'android_subject_result', 'KYVKK16119600056_2019.03.03_153604.csv')
+        with open(source_file) as source:
+            tmpdir.join('device_run1.csv').write(source.read())
+        tmpdir.join('device_run2.csv').write('datetime,cpu,mem\n')
+
+        test_logs_aggregated = android_plugin.aggregate_android_subject(str(tmpdir))
+
+        assert test_logs_aggregated['android_cpu'] == pytest.approx(0.94)
+        assert test_logs_aggregated['android_mem'] == pytest.approx(1135048.4)
+
+    def test_aggregate_android_final_no_aggregated_file(self, android_plugin, tmpdir):
+        tmpdir.join('device_run1.csv').write('datetime,cpu,mem\n')
+
+        aggregated_final_rows = android_plugin.aggregate_android_final(str(tmpdir))
+
+        assert aggregated_final_rows == OrderedDict()
 
 class TestPerfettoPlugin(object):
 
@@ -841,3 +933,213 @@ class TestTrepnPlugin(object):
         assert aggregated_final_rows['Battery Power* [uW] (Raw)'] == '2301245.088235294'
         assert aggregated_final_rows['Battery Temperature [1/10 C]'] == '300.0'
         assert aggregated_final_rows['Memory Usage [KB]'] == '2650836.2352941176'
+
+class TestFrametimesPlugin(object):
+    # Column names as printed by "dumpsys gfxinfo <app> framestats"
+    LEGACY_COLUMNS = ['Flags', 'IntendedVsync', 'Vsync', 'OldestInputEvent', 'NewestInputEvent',
+                      'HandleInputStart', 'AnimationStart', 'PerformTraversalsStart', 'DrawStart', 'SyncQueued',
+                      'SyncStart', 'IssueDrawCommandsStart', 'SwapBuffers', 'FrameCompleted',
+                      'DequeueBufferDuration', 'QueueBufferDuration', 'GpuCompleted']
+    CURRENT_COLUMNS = ['Flags', 'FrameTimelineVsyncId', 'IntendedVsync', 'Vsync', 'InputEventId',
+                       'HandleInputStart', 'AnimationStart', 'PerformTraversalsStart', 'DrawStart', 'FrameDeadline',
+                       'FrameInterval', 'FrameStartTime', 'SyncQueued', 'SyncStart', 'IssueDrawCommandsStart',
+                       'SwapBuffers', 'FrameCompleted', 'DequeueBufferDuration', 'QueueBufferDuration',
+                       'GpuCompleted', 'SwapBuffersCompleted', 'DisplayPresentTime', 'CommandSubmissionCompleted']
+
+    @pytest.fixture()
+    def mock_device(self):
+        return Mock()
+
+    @pytest.fixture()
+    def frametimes_plugin(self):
+        return Frametimes({'sample_interval': 100}, {})
+
+    @staticmethod
+    def framestats_output(columns, frames, header=True):
+        """Builds framestats output with one row per (IntendedVsync, FrameCompleted) pair"""
+        lines = ['---PROFILEDATA---']
+        if header:
+            lines.append(','.join(columns) + ',')
+        for intended_vsync, frame_completed in frames:
+            row = [str(1000 + i) for i in range(len(columns))]
+            row[0] = '0'
+            row[columns.index('IntendedVsync')] = str(intended_vsync)
+            row[columns.index('FrameCompleted')] = str(frame_completed)
+            lines.append(','.join(row) + ',')
+        lines.append('---PROFILEDATA---')
+        return '\n'.join(lines)
+
+    def test_get_frame_times_legacy_format(self, frametimes_plugin, mock_device):
+        frames = [(5000000, 15000000), (25000000, 50000000)]
+        mock_device.shell.return_value = self.framestats_output(self.LEGACY_COLUMNS, frames)
+
+        result = list(frametimes_plugin.get_frame_times(mock_device, 'com.example.app'))
+
+        assert result == [list(frame) for frame in frames]
+
+    def test_get_frame_times_current_format(self, frametimes_plugin, mock_device):
+        frames = [(5000000, 15000000), (25000000, 50000000)]
+        mock_device.shell.return_value = self.framestats_output(self.CURRENT_COLUMNS, frames)
+
+        result = list(frametimes_plugin.get_frame_times(mock_device, 'com.example.app'))
+
+        assert result == [list(frame) for frame in frames]
+
+    def test_get_frame_times_multiple_windows(self, frametimes_plugin, mock_device):
+        first = self.framestats_output(self.CURRENT_COLUMNS, [(5000000, 15000000)])
+        second = self.framestats_output(self.CURRENT_COLUMNS, [(25000000, 50000000)])
+        mock_device.shell.return_value = first + '\n' + second
+
+        result = list(frametimes_plugin.get_frame_times(mock_device, 'com.example.app'))
+
+        assert result == [[5000000, 15000000], [25000000, 50000000]]
+
+    def test_get_frame_times_without_header_uses_legacy_columns(self, frametimes_plugin, mock_device):
+        mock_device.shell.return_value = self.framestats_output(self.LEGACY_COLUMNS, [(5000000, 15000000)],
+                                                                header=False)
+
+        result = list(frametimes_plugin.get_frame_times(mock_device, 'com.example.app'))
+
+        assert result == [[5000000, 15000000]]
+
+    def test_get_frame_times_no_process(self, frametimes_plugin, mock_device):
+        mock_device.shell.return_value = 'No process found for: com.example.app'
+
+        with pytest.raises(Exception) as exception:
+            frametimes_plugin.get_frame_times(mock_device, 'com.example.app')
+
+        assert str(exception.value) == 'FrameTimes Profiler: No process found for: com.example.app'
+
+
+class TestGarbagecollectionPlugin(object):
+    LOGCAT = [
+        '03-03 14:35:46.123  1234  1240 I com.example.app: Background concurrent copying GC freed 63218(3MB) '
+        'AllocSpace objects, 18(744KB) LOS objects, 49% free, 4MB/9MB, paused 63us total 102.734ms\n',
+        '12-01 10:00:00.000  1234  1240 I com.example.app: Background young concurrent mark compact GC freed '
+        '3253KB AllocSpace bytes, 6(120KB) LOS objects, 59% free, 4867KB/11MB, paused 1.072ms,4.567ms total 30.106ms\n',
+        '12-01 10:00:01.000  1234  1234 I com.example.app: Explicit concurrent mark compact GC freed 1024KB '
+        'AllocSpace bytes, 0(0B) LOS objects, 49% free, 4MB/8MB, paused 0.5ms total 12.1ms\n',
+        '12-01 10:00:02.000  1234  1240 I com.example.app: Waiting for a blocking GC Alloc\n',
+        '12-01 10:00:03.000   567   600 I ActivityManager: Displayed com.example.app/.MainActivity: +350ms\n',
+    ]
+
+    @pytest.fixture()
+    def mock_device(self):
+        device = Mock()
+        device.id = 'device_id'
+        return device
+
+    @pytest.fixture()
+    def gc_plugin(self, tmpdir):
+        plugin = Garbagecollection({}, {})
+        plugin.set_output(str(tmpdir))
+        return plugin
+
+    @staticmethod
+    def read_total(output_dir):
+        total_files = [f for f in os.listdir(output_dir) if f.startswith('total_')]
+        assert len(total_files) == 1
+        with open(op.join(output_dir, total_files[0])) as total:
+            return total.read().split()
+
+    def test_start_profiling_logcat_output_in_output_dir(self, gc_plugin, mock_device, tmpdir):
+        gc_plugin.start_profiling(mock_device)
+
+        assert op.dirname(gc_plugin.logcat_output) == str(tmpdir)
+
+    def test_collect_results(self, gc_plugin, mock_device, tmpdir):
+        def pull(remote, local):
+            with open(local, 'w') as f:
+                f.writelines(self.LOGCAT)
+            return b'1 file pulled'
+
+        mock_device.pull.side_effect = pull
+        gc_plugin.start_profiling(mock_device)
+
+        gc_plugin.collect_results(mock_device)
+
+        assert mock_device.mock_calls[0] == call.shell('logcat -f /data/local/tmp/logcat.txt -d')
+        assert mock_device.mock_calls[1] == call.pull('/data/local/tmp/logcat.txt', gc_plugin.logcat_output)
+        mock_device.shell.assert_any_call('rm -f /data/local/tmp/logcat.txt')
+        # Both the old and the new ART log formats are counted
+        assert self.read_total(str(tmpdir)) == ['garbage_collection_count', '3']
+        assert not op.exists(gc_plugin.logcat_output)
+
+    @pytest.mark.parametrize('pull_result', [None, b'', b'adb: error: failed to stat remote object'])
+    @patch('logging.Logger.critical')
+    def test_collect_results_pull_failed(self, logger_critical, pull_result, gc_plugin, mock_device, tmpdir):
+        mock_device.pull.return_value = pull_result
+        gc_plugin.start_profiling(mock_device)
+
+        gc_plugin.collect_results(mock_device)
+
+        logger_critical.assert_called_once()
+        mock_device.shell.assert_any_call('rm -f /data/local/tmp/logcat.txt')
+        assert os.listdir(str(tmpdir)) == []
+
+    @patch('logging.Logger.critical')
+    def test_collect_results_pulled_file_empty(self, logger_critical, gc_plugin, mock_device, tmpdir):
+        def pull(remote, local):
+            open(local, 'w').close()
+            return b'1 file pulled'
+
+        mock_device.pull.side_effect = pull
+        gc_plugin.start_profiling(mock_device)
+
+        gc_plugin.collect_results(mock_device)
+
+        logger_critical.assert_called_once()
+        assert not [f for f in os.listdir(str(tmpdir)) if f.startswith('total_')]
+
+    def test_aggregate_subject(self, gc_plugin, tmpdir):
+        tmpdir.join('total_device_id_1.csv').write('garbage_collection_count\n3\n')
+        tmpdir.join('total_device_id_2.csv').write('garbage_collection_count\n5\n')
+
+        gc_plugin.aggregate_subject()
+
+        with open(op.join(str(tmpdir), 'all_garbage_collection_counts.csv')) as output:
+            rows = list(csv.reader(output))
+        assert rows[0] == ['garbage_collection_count']
+        assert sorted(rows[1:]) == [['3'], ['5']]
+
+
+class TestBatterymanagerPlugin(object):
+
+    def test_trapezoid_method(self):
+        df = pd.DataFrame({'power': [1.0, 2.0, 3.0], 'Timestamp': [0.0, 1.0, 2.0]})
+
+        assert Batterymanager.trapezoid_method(df) == pytest.approx(4.0)
+
+    @patch('AndroidRunner.Plugins.batterymanager.Batterymanager.np')
+    def test_trapezoid_method_numpy_without_trapezoid(self, np_mock):
+        # NumPy < 2.0 only provides trapz
+        del np_mock.trapezoid
+        np_mock.trapz.return_value = 4.0
+        df = pd.DataFrame({'power': [1.0, 2.0, 3.0], 'Timestamp': [0.0, 1.0, 2.0]})
+
+        assert Batterymanager.trapezoid_method(df) == 4.0
+        np_mock.trapz.assert_called_once()
+
+    def test_aggregate_batterymanager_runs(self, tmpdir):
+        tmpdir.join('device_id_run1.csv').write('Timestamp,BATTERY_PROPERTY_CURRENT_NOW,EXTRA_VOLTAGE\n'
+                                                '1000,-500000,4000\n'
+                                                '2000,-500000,4000\n'
+                                                '3000,-500000,4000\n')
+
+        runs = Batterymanager.aggregate_batterymanager_runs(str(tmpdir))
+
+        assert len(runs) == 1
+        assert 'Timestamp' not in runs.columns
+        assert 'power' not in runs.columns
+        assert runs['Avg power (W)'][0] == pytest.approx(2.0)
+        assert runs['Energy trapz (J)'][0] == pytest.approx(4.0)
+
+    def test_aggregate_batterymanager_runs_without_power_columns(self, tmpdir):
+        tmpdir.join('device_id_run1.csv').write('Timestamp,EXTRA_LEVEL\n'
+                                                '1000,50\n'
+                                                '2000,49\n')
+
+        runs = Batterymanager.aggregate_batterymanager_runs(str(tmpdir))
+
+        assert 'Timestamp' not in runs.columns
+        assert runs['EXTRA_LEVEL'][0] == pytest.approx(49.5)

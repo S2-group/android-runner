@@ -4,6 +4,7 @@ import pytest
 from mock import MagicMock, Mock, call, patch
 
 import AndroidRunner.Adb as Adb
+from AndroidRunner.pyand import ADB
 from AndroidRunner.Device import Device
 from AndroidRunner.Devices import Devices
 from AndroidRunner.util import ConfigError
@@ -906,7 +907,7 @@ class TestAdb(object):
 
         assert result == 'push output'
         expected_calls = [call.set_target_by_name(device_id),
-                          call.run_cmd('push {} {}'.format(local_path, remote_path))]
+                          call.run_cmd(['push', local_path, remote_path])]
         assert mock_adb.mock_calls == expected_calls
 
     def test_pull_no_error(self):
@@ -923,7 +924,7 @@ class TestAdb(object):
 
         assert result == 'pull output'
         expected_calls = [call.set_target_by_name(device_id),
-                          call.run_cmd('pull {} {}'.format(remote_path, local_path))]
+                          call.run_cmd(['pull', remote_path, local_path])]
         assert mock_adb.mock_calls == expected_calls
 
     def test_pull_error_no_bytes_in(self):
@@ -940,7 +941,7 @@ class TestAdb(object):
 
         assert result == 'pull output'
         expected_calls = [call.set_target_by_name(device_id),
-                          call.run_cmd('pull {} {}'.format(remote_path, local_path))]
+                          call.run_cmd(['pull', remote_path, local_path])]
         assert mock_adb.mock_calls == expected_calls
 
     def test_pull_error_with_bytes_in(self):
@@ -957,8 +958,36 @@ class TestAdb(object):
 
         assert result == 'bytes in error'
         expected_calls = [call.set_target_by_name(device_id),
-                          call.run_cmd('pull {} {}'.format(remote_path, local_path))]
+                          call.run_cmd(['pull', remote_path, local_path])]
         assert mock_adb.mock_calls == expected_calls
+
+    @staticmethod
+    def adb_with_mocked_process(popen_mock):
+        process = Mock()
+        process.communicate.return_value = (b'Android Debug Bridge version 1.0.41', None)
+        process.wait.return_value = 0
+        popen_mock.return_value = process
+        adb_instance = ADB('adb')
+        adb_instance._ADB__devices = {0: '123'}
+        return adb_instance
+
+    @patch('subprocess.Popen')
+    def test_pull_path_with_spaces(self, popen_mock):
+        Adb.adb = self.adb_with_mocked_process(popen_mock)
+
+        Adb.pull('123', '/data/local/tmp/log file.txt', '/home/user/my results/log file.txt')
+
+        assert popen_mock.call_args[0][0] == ['adb', '-s', '123', 'pull', '/data/local/tmp/log file.txt',
+                                              '/home/user/my results/log file.txt']
+
+    @patch('subprocess.Popen')
+    def test_push_path_with_spaces(self, popen_mock):
+        Adb.adb = self.adb_with_mocked_process(popen_mock)
+
+        Adb.push('123', '/home/user/my config/config.pbtx', '/data/local/tmp/config.pbtx')
+
+        assert popen_mock.call_args[0][0] == ['adb', '-s', '123', 'push', '/home/user/my config/config.pbtx',
+                                              '/data/local/tmp/config.pbtx']
 
     def test_logcat_no_regex(self):
         mock_adb = Mock()

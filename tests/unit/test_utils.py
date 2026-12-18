@@ -326,3 +326,13 @@ class TestUSBHandler(object):
         assert "Could not execute USB command: error" in str(exception_result.value)
 
         popen_mock.assert_called_once_with(["enable"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    @patch("subprocess.Popen")
+    def test_run_command_throw_stderr_non_ascii(self, popen_mock, usb_handler):
+        proc_object = Mock()
+        proc_object.communicate.return_value = (None, "port 2: power off \u2713".encode("utf-8"))
+        popen_mock.return_value = proc_object
+
+        with pytest.raises(USBHandlerException) as exception_result:
+            usb_handler._run_command("enable")
+        assert "Could not execute USB command: port 2: power off" in str(exception_result.value)

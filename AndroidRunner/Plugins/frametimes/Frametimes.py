@@ -28,12 +28,29 @@ class Frametimes(Profiler):
         if 'No process found' in result:
             raise Exception('FrameTimes Profiler: {}'.format(result))
 
-        filteredResult = filter(lambda row: not row.startswith('Flags') and row != '---PROFILEDATA---', result.split())
+        rows = result.split()
+        intended_vsync, frame_completed = self.find_columns(rows)
+        filteredResult = filter(lambda row: not row.startswith('Flags') and row != '---PROFILEDATA---', rows)
 
-        return map(lambda stats: self.extract_frame_start_end(stats.split(',')), filteredResult)
+        return map(lambda stats: self.extract_frame_start_end(stats.split(','), intended_vsync, frame_completed),
+                   filteredResult)
 
-    def extract_frame_start_end(self, frame_times):
-        return [int(frame_times[1]), int(frame_times[13])]
+    @staticmethod
+    def find_columns(rows):
+        """Returns the indices of the IntendedVsync and FrameCompleted columns.
+
+        Android 12 inserted new columns before them (e.g. FrameTimelineVsyncId), so the indices are read from the
+        header. Without a header, the indices of Android 11 and older are used.
+        """
+        for row in rows:
+            if row.startswith('Flags'):
+                columns = row.split(',')
+                if 'IntendedVsync' in columns and 'FrameCompleted' in columns:
+                    return columns.index('IntendedVsync'), columns.index('FrameCompleted')
+        return 1, 13
+
+    def extract_frame_start_end(self, frame_times, intended_vsync=1, frame_completed=13):
+        return [int(frame_times[intended_vsync]), int(frame_times[frame_completed])]
 
     def start_profiling(self, device, **kwargs):
         self.profile = True

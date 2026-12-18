@@ -185,7 +185,9 @@ class Batterymanager(Profiler):
 
     @staticmethod
     def trapezoid_method(df):
-        return np.trapz(df['power'].values, df['Timestamp'].values)
+        # numpy.trapz was renamed to numpy.trapezoid in NumPy 2.0 and has since been removed
+        trapezoid = getattr(np, 'trapezoid', None) or np.trapz
+        return trapezoid(df['power'].values, df['Timestamp'].values)
 
     @staticmethod
     def aggregate_batterymanager_runs(logs_dir):
@@ -211,7 +213,8 @@ class Batterymanager(Profiler):
 
             runs = pd.concat([runs, pd.DataFrame(stats, index=[0])], ignore_index=True)
 
-        runs = runs.drop(columns=['Timestamp', 'power'], axis=1)
+        # 'power' only exists when current and voltage were collected
+        runs = runs.drop(columns=['Timestamp', 'power'], errors='ignore')
         return runs
 
     @staticmethod

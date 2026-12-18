@@ -150,22 +150,22 @@ def success_or_exception(result, success_msg, fail_msg):
         raise AdbError(result)
 
 
-# Same with push_local_file(), but with the quotes removed
-# adb doesn't want quotes for some reason
+# Same with push_local_file()
+# The arguments are passed as a list so that paths containing spaces are not split
 # noinspection PyProtectedMember
 def push(device_id, local, remote):
     adb.set_target_by_name(device_id)
-    adb.run_cmd('push %s %s' % (local, remote))
+    adb.run_cmd(['push', local, remote])
     # WARNING: Accessing class private variables
     return adb._ADB__output
 
 
-# Same with get_remote_file(), but with the quotes removed
-# adb doesn't want quotes for some reason
+# Same with get_remote_file()
+# The arguments are passed as a list so that paths containing spaces are not split
 # noinspection PyProtectedMember
 def pull(device_id, remote, local):
     adb.set_target_by_name(device_id)
-    adb.run_cmd('pull %s %s' % (remote, local))
+    adb.run_cmd(['pull', remote, local])
     # WARNING: Accessing class private variables
     if adb._ADB__error and "bytes in" in adb._ADB__error:
         adb._ADB__output = adb._ADB__error

@@ -11,6 +11,9 @@ class ConfigError(Exception):
 
 
 class Garbagecollection(Profiler):
+    # Writable by the adb shell user on all Android versions, unlike /mnt/sdcard on Android 11 and newer
+    DEVICE_LOGCAT_FILE = '/data/local/tmp/logcat.txt'
+
     def __init__(self, config, paths):
         super(Garbagecollection, self).__init__(config, paths)
         self.output_dir = ''
@@ -19,19 +22,22 @@ class Garbagecollection(Profiler):
 
     def start_profiling(self, device, **kwargs):
         self.profile = True
-        self.logcat_output = '{}logcat_{}_{}.txt'.format(self.output_dir, device.id, time.strftime('%Y.%m.%d_%H%M%S'))
+        self.logcat_output = op.join(self.output_dir,
+                                     'logcat_{}_{}.txt'.format(device.id, time.strftime('%Y.%m.%d_%H%M%S')))
 
     def stop_profiling(self, device, **kwargs):
         self.profile = False
 
     def collect_results(self, device, path=None):
-        device.shell('logcat -f /mnt/sdcard/logcat.txt -d')
+        device.shell('logcat -f {} -d'.format(self.DEVICE_LOGCAT_FILE))
+        device.pull(self.DEVICE_LOGCAT_FILE, self.logcat_output)
+        # logcat -f appends, so the device file is removed even if the pull failed
+        device.shell('rm -f {}'.format(self.DEVICE_LOGCAT_FILE))
 
-        if 'error' in device.pull('/mnt/sdcard/logcat.txt', self.logcat_output).decode():
+        # The output of the pull does not reliably report failures, so the local file is checked instead
+        if not op.isfile(self.logcat_output) or op.getsize(self.logcat_output) == 0:
             self.logger.critical('Failed to pull logcat log file from the device which makes it impossible to gather GC calls.')
             return
-
-        device.shell('rm -f /mnt/sdcard/logcat.txt')
 
         collections_filename = 'collections_{}_{}.csv'.format(device.id, time.strftime('%Y.%m.%d_%H%M%S'))
         total_filename = 'total_{}_{}.csv'.format(device.id, time.strftime('%Y.%m.%d_%H%M%S'))
@@ -41,7 +47,8 @@ class Garbagecollection(Profiler):
             with open(op.join(self.output_dir, collections_filename), 'w+') as output:
                 lines = logcat.readlines()
                 for i, line in enumerate(lines):
-                    if 'GC freed' in line and 'AllocSpace objects,' in line:
+                    # Older ART releases log "AllocSpace objects,", newer ones (AOSP android15-release onwards) "AllocSpace bytes,"
+                    if 'GC freed' in line and 'AllocSpace' in line:
                         output.write(line)
                         collections_count += 1
         with open(op.join(self.output_dir, total_filename), 'a') as output:
@@ -65,7 +72,7 @@ class Garbagecollection(Profiler):
     def aggregate_subject(self):
         with open(op.join(self.output_dir, 'all_garbage_collection_counts.csv'), 'w+') as output:
             writer = csv.writer(output)
-            writer.writerow(['delayed_frames'])
+            writer.writerow(['garbage_collection_count'])
             for output_file in os.listdir(self.output_dir):
                 if output_file.startswith("total"):
                     writer.writerow([int(open(op.join(self.output_dir, output_file)).readlines()[1])])

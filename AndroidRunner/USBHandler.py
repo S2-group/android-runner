@@ -74,7 +74,7 @@ class USBHandler(object):
             raise USBHandlerException("TimeOutError while executing USB command.")
 
         if stderr:
-            err = stderr.decode("ascii")
+            err = stderr.decode("ascii", errors="replace")
             raise USBHandlerException(f"Could not execute USB command: {err}")
 
 class USBHandlerException(Exception):
