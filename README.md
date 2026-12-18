@@ -22,6 +22,7 @@ As visualized below, Android Runner consists of the following components:
 - [How to Cite Android Runner](#how-to-cite-android-runner)
 - [Setup](#setup)
 - [Quick Start](#quick-start)
+- [Thermal Gate](#thermal-gate)
 - [Structure](#structure)
   - [devices.json](#devicesjson)
   - [Experiment Configuration](#experiment-configuration)
@@ -55,3 +56,25 @@ python3 android-runner path_to_your_config.json
 Example configuration files can be found in the subdirectories of the `examples` directory.
 
 **More information about the specifics of Android Runner and use cases can be found in the [Wiki tab](https://github.com/S2-group/android-runner/wiki).**
+
+## Thermal Gate
+A device that is thermally throttled runs slower and draws a different amount of power, so runs that start on a hot device are not comparable with runs that start on a cool one. When the thermal gate is enabled, Android Runner checks the device before every run, before the subject is launched and before profiling starts. It reads Android's own thermal status with `adb shell dumpsys thermalservice` (0 none, 1 light, 2 moderate, 3 severe, 4 critical, 5 emergency, 6 shutdown). While the status is above the allowed maximum, the device rests with its screen off and the status is read again at every poll interval. The run starts as soon as the device has cooled, or when the timeout expires, in which case a warning is logged. The gate never stops an experiment: if the thermal status cannot be read (Android 9 or lower), a warning is logged and the run starts without waiting.
+
+Enable it when consecutive runs heat the device, for example in energy or performance experiments with many repetitions or long runs. The thermal status requires Android 10 (API level 29) or higher.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `thermal_gate_enabled` | `false` | Enables the thermal gate. When `false`, nothing is read from the device and nothing is written. |
+| `thermal_gate_max_status` | `1` | Highest thermal status (0 to 6) at which a run may start. The default rests the device at moderate throttling or worse; light throttling is common on a device under load. |
+| `thermal_gate_poll_interval_seconds` | `60` | Seconds between two readings while the device rests. |
+| `thermal_gate_timeout_seconds` | `600` | Maximum seconds to wait before the run starts anyway. `0` only records the thermal state. |
+| `thermal_gate_screen_off` | `true` | Turns a lit screen off during a rest and back on before the run, because a lit screen keeps heating the device. A screen that is already off is left off, so the run starts in the screen state it arrived in. Set it to `false` for experiments that must not change the screen state. The device should have no lock screen (set to None), otherwise it shows the lock screen after a rest. |
+
+```json
+"thermal_gate_enabled": true,
+"thermal_gate_max_status": 1,
+"thermal_gate_poll_interval_seconds": 60,
+"thermal_gate_timeout_seconds": 600
+```
+
+Every gate decision is logged, and one row per run is appended to `thermal_gate.csv` in the experiment's output directory, next to `experiment.log`. The columns are `timestamp`, `device`, `subject`, `browser` (web experiments only), `run`, `status_on_arrival`, `skin_temperature_on_arrival` and `cpu_temperature_on_arrival` (the hottest skin and CPU sensors in °C, when the device reports them), `seconds_waited`, `status_at_start`, and `cooled` (`true`, `false` when the timeout expired, or `unavailable`). Use it to analyse or exclude runs that started thermally throttled. When an experiment is continued with `--progress`, rows are appended to the same file, so a run that was interrupted may appear twice; the `timestamp` tells them apart.

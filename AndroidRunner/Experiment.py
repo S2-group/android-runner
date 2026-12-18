@@ -12,6 +12,7 @@ import paths
 from .Devices import Devices
 from .Profilers import Profilers
 from .Scripts import Scripts
+from .ThermalGate import ThermalGate
 from .util import ConfigError, makedirs, slugify_dir
 from AndroidRunner.PrematureStoppableRun import PrematureStoppableRun 
 import multiprocessing as mp
@@ -45,6 +46,7 @@ class Experiment(object):
 
         self.usb_handler_config = config.get("usb_handler", None)
         self.usb_handler = USBHandler(self.usb_handler_config)
+        self.thermal_gate = ThermalGate(config)
 
         self.run_stopping_condition_config = config.get("run_stopping_condition", None)
         self.queue = mp.Queue()
@@ -114,6 +116,10 @@ class Experiment(object):
         self.before_every_run_subject(current_run)
 
     def run_run(self, current_run):
+        # Before run(), so a hot device rests before the subject is launched and profiling starts
+        if self.thermal_gate.enabled:
+            self.thermal_gate.wait(self.devices.get_device(current_run['device']), current_run,
+                                   paths.BASE_OUTPUT_DIR)
         if 'browser' in current_run:
             self.run(self.devices.get_device(current_run['device']), current_run['path'],
                      int(current_run['runCount']), current_run, browser=current_run['browser'])

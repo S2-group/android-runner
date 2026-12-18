@@ -752,6 +752,49 @@ class TestExperiment(object):
 
         run.assert_called_once_with(mock_device, test_run['path'], int(test_run['runCount']), test_run)
 
+    def test_init_thermal_gate_disabled_by_default(self, default_experiment):
+        assert default_experiment.thermal_gate.enabled is False
+
+    @patch('AndroidRunner.Tests.check_dependencies')
+    @patch('AndroidRunner.Devices.Devices.__init__')
+    def test_init_thermal_gate_invalid_config(self, mock_devices, mock_test):
+        mock_devices.return_value = None
+        with pytest.raises(ConfigError):
+            Experiment({'devices': 'fake_device', 'thermal_gate_enabled': 'yes'}, None, False)
+
+    @patch('AndroidRunner.ThermalGate.ThermalGate.read')
+    @patch('AndroidRunner.Experiment.Experiment.run')
+    def test_run_run_thermal_gate_disabled(self, run, read, default_experiment):
+        mock_device = Mock()
+        mock_devices = Mock()
+        mock_devices.get_device.return_value = mock_device
+        default_experiment.devices = mock_devices
+        test_run = {'device': 'test_device', 'path': 'test_path', 'runCount': '123'}
+        default_experiment.run_run(test_run)
+
+        read.assert_not_called()
+        mock_device.shell.assert_not_called()
+        run.assert_called_once_with(mock_device, test_run['path'], int(test_run['runCount']), test_run)
+
+    @patch('AndroidRunner.ThermalGate.ThermalGate.wait')
+    @patch('AndroidRunner.Experiment.Experiment.run')
+    def test_run_run_thermal_gate_enabled(self, run, wait, tmpdir, default_experiment):
+        paths.BASE_OUTPUT_DIR = str(tmpdir)
+        mock_device = Mock()
+        mock_devices = Mock()
+        mock_devices.get_device.return_value = mock_device
+        default_experiment.devices = mock_devices
+        default_experiment.thermal_gate.enabled = True
+        mock_manager = Mock()
+        mock_manager.attach_mock(wait, "wait_managed")
+        mock_manager.attach_mock(run, "run_managed")
+        test_run = {'device': 'test_device', 'path': 'test_path', 'runCount': '123'}
+        default_experiment.run_run(test_run)
+
+        expected_calls = [call.wait_managed(mock_device, test_run, str(tmpdir)),
+                          call.run_managed(mock_device, test_run['path'], int(test_run['runCount']), test_run)]
+        assert mock_manager.mock_calls == expected_calls
+
     @patch('AndroidRunner.Experiment.Experiment.last_run_device')
     @patch('AndroidRunner.Experiment.Experiment.last_run_subject')
     def test_finish_run(self, last_run_subject, last_run_device, default_experiment):
